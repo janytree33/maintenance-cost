@@ -1,40 +1,24 @@
 // functions/_middleware.js
-// 관리비 앱 접속 제한 (공유 Supabase 보안 정리 3단계 — 경영지원/docs/plans/01_공유Supabase_보안정리_plan.md)
-//  - 모든 주소(ace7.janytree.app, maintenance-cost.pages.dev)와 /api/ask-ai 를 한꺼번에 막는다
-//  - 비밀번호는 코드에 쓰지 않고 Cloudflare Pages 환경 변수 SITE_PASSWORD (비밀) 에서 읽는다
-//  - 맞으면 30일짜리 쿠키를 주고, 그동안은 다시 묻지 않는다. 비밀번호를 바꾸면 모두 다시 로그인
-//  - SITE_PASSWORD 가 아직 없으면 아무도 못 들어가게 막는다 (설정 실수로 열려 버리는 것 방지)
+// 관리비 앱 접속 제한 및 세션 인증 미들웨어
+// - 모든 페이지와 /api/* 요청을 한꺼번에 보호합니다.
+// - 비밀번호는 Cloudflare Pages 환경변수 SITE_PASSWORD에서 읽습니다.
+// - 서명 + 만료 시각(30일)이 포함된 HttpOnly; Secure; SameSite=Lax 쿠키를 사용합니다.
+// - 로그인 실패 횟수가 누적되면 일정 시간 요청을 차단(429)합니다.
 
-const COOKIE = "ace7_auth";
-const MAX_AGE = 60 * 60 * 24 * 30; // 30일
-const enc = new TextEncoder();
+import {
+  buildLogoutCookie,
+  buildSessionCookie,
+  checkLoginRateLimit,
+  constantTimeEqual,
+  createSessionToken,
+  getClientIp,
+  recordLoginFailure,
+  resetLoginFailures,
+  verifySessionRequest,
+} from "./_lib/auth.js";
 
-/** 비밀번호로 만든 열쇠값 (쿠키에 넣음 — 비밀번호 자체는 쿠키에 안 들어감) */
-async function sessionToken(password) {
-  const key = await crypto.subtle.importKey("raw", enc.encode(password), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode("ace7-session-v1"));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/** 두 글자열이 같은지 (글자마다 시간 차이가 나지 않게) */
-function same(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-function readCookie(request, name) {
-  const raw = request.headers.get("Cookie") || "";
-  for (const part of raw.split(";")) {
-    const [k, ...v] = part.trim().split("=");
-    if (k === name) return v.join("=");
-  }
-  return "";
-}
-
-/** 로그인 화면 (JT 디자인 토큰만 사용) */
-function loginPage(message, status = 200) {
+/** 로그인 화면 HTML 생성 */
+function loginPage(message, status = 200, extraHeaders = {}) {
   const html = `<!doctype html>
 <html lang="ko">
 <head>
@@ -70,7 +54,14 @@ function loginPage(message, status = 200) {
   </form>
 </body>
 </html>`;
-  return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+  });
 }
 
 export async function onRequest(context) {
@@ -78,40 +69,90 @@ export async function onRequest(context) {
   const url = new URL(request.url);
   const password = env.SITE_PASSWORD;
 
-  // 비밀번호가 아직 설정되지 않았으면 전부 막음
+  // 비밀번호 환경변수가 설정되지 않았으면 전체 차단
   if (!password) {
-    return new Response("관리자 설정이 필요해요 (SITE_PASSWORD 환경 변수).", { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    if (url.pathname.startsWith("/api/")) {
+      return new Response(
+        JSON.stringify({ error: "관리자 설정이 필요해요 (SITE_PASSWORD 환경 변수)." }),
+        { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } }
+      );
+    }
+    return new Response("관리자 설정이 필요해요 (SITE_PASSWORD 환경 변수).", {
+      status: 503,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    });
   }
-  const token = await sessionToken(password);
 
-  // 로그인
+  // 로그인 처리
   if (url.pathname === "/__auth/login" && request.method === "POST") {
+    const clientIp = getClientIp(request);
+    const rateCheck = checkLoginRateLimit(clientIp);
+    if (!rateCheck.allowed) {
+      const waitMinutes = Math.max(1, Math.ceil(rateCheck.retryAfterSeconds / 60));
+      return loginPage(
+        `비밀번호를 여러 번 틀려 잠시 제한되었어요. 약 ${waitMinutes}분 뒤에 다시 시도해 주세요.`,
+        429,
+        { "Retry-After": String(rateCheck.retryAfterSeconds) }
+      );
+    }
+
     const form = await request.formData();
     const input = String(form.get("password") || "");
-    if (!same(await sessionToken(input), token)) {
-      await new Promise((r) => setTimeout(r, 800)); // 마구 넣어 보기 늦추기
-      return loginPage("비밀번호가 맞지 않아요.", 401);
+
+    if (!constantTimeEqual(input, String(password))) {
+      await new Promise((r) => setTimeout(r, 800));
+      const failure = recordLoginFailure(clientIp);
+      if (failure.blocked) {
+        const waitMinutes = Math.max(1, Math.ceil(failure.retryAfterSeconds / 60));
+        return loginPage(
+          `비밀번호를 5회 틀려 약 ${waitMinutes}분간 로그인이 제한됩니다.`,
+          429,
+          { "Retry-After": String(failure.retryAfterSeconds) }
+        );
+      }
+      return loginPage(
+        `비밀번호가 맞지 않아요. (남은 시도: ${failure.remainingAttempts}회)`,
+        401
+      );
     }
+
+    resetLoginFailures(clientIp);
+    const token = await createSessionToken(env);
     return new Response(null, {
       status: 303,
       headers: {
         Location: "/",
-        "Set-Cookie": `${COOKIE}=${token}; Path=/; Max-Age=${MAX_AGE}; HttpOnly; Secure; SameSite=Lax`,
+        "Set-Cookie": buildSessionCookie(token),
+        "Cache-Control": "no-store",
       },
     });
   }
 
-  // 로그아웃: /__auth/logout
+  // 로그아웃 처리
   if (url.pathname === "/__auth/logout") {
-    return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax` } });
+    return new Response(null, {
+      status: 303,
+      headers: {
+        Location: "/",
+        "Set-Cookie": buildLogoutCookie(),
+        "Cache-Control": "no-store",
+      },
+    });
   }
 
-  // 로그인된 사람은 통과
-  if (same(readCookie(request, COOKIE), token)) return next();
+  // 세션 검증
+  const sessionResult = await verifySessionRequest(request, env);
+  if (sessionResult.ok) {
+    return next();
+  }
 
-  // 안 된 사람: AI 질문 등 API 는 401, 화면은 로그인 페이지
+  // 미인증 요청 차단: API는 JSON 401/503, 일반 경로는 로그인 화면 401
   if (url.pathname.startsWith("/api/")) {
-    return new Response(JSON.stringify({ error: "로그인이 필요해요." }), { status: 401, headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ error: sessionResult.error }), {
+      status: sessionResult.status,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
   }
+
   return loginPage("", 401);
 }

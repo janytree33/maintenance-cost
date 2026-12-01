@@ -1,10 +1,5 @@
-const SUPABASE_URL = 'https://qapmjkowevzwjyiqsnuz.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFhcG1qa293ZXZ6d2p5aXFzbnV6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkxMzY1MTcsImV4cCI6MjA5NDcxMjUxN30.WS6aSvUG1UYHQN0Z2erekIpv69ZPTuQ8RCcLs8lMlLc';
-
-let supabaseClient;
-if (SUPABASE_URL !== '여기에_SUPABASE_URL을_입력하세요') {
-    supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-}
+// 관리비 데이터는 브라우저에서 직접 DB에 접근하지 않고,
+// 로그인 세션이 검증되는 서버 API(/api/maintenance-fees)를 통해서만 조회·저장합니다.
 
 // -----------------------------------------------------------------
 // 1. 네비게이션(화면 전환) 로직
@@ -62,11 +57,6 @@ document.getElementById('uploadBtn').addEventListener('click', async () => {
     const fileInput = document.getElementById('htmlFileInput');
     if (!fileInput.files || fileInput.files.length === 0) {
         showResultModal("HTML 명세서 파일을 선택해주세요.");
-        return;
-    }
-
-    if (!supabaseClient) {
-        showResultModal("데이터베이스 연결 설정이 완료되지 않았습니다.");
         return;
     }
 
@@ -197,22 +187,23 @@ async function parseAndSaveHTML(htmlString) {
         fee_items: feeItems
     };
 
-    const { data: existingData, error: searchError } = await supabaseClient
-        .from('maintenance_fees')
-        .select('id')
-        .eq('id', uniqueId)
-        .maybeSingle();
+    const response = await fetch('/api/maintenance-fees', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record)
+    });
 
-    if (searchError) throw searchError;
-    const isUpdate = existingData !== null;
+    if (response.status === 401) {
+        window.location.reload();
+        throw new Error('로그인이 필요합니다.');
+    }
 
-    const { error: upsertError } = await supabaseClient
-        .from('maintenance_fees')
-        .upsert(record);
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(result.error || '데이터 저장에 실패했습니다.');
+    }
 
-    if (upsertError) throw upsertError;
-
-    return { isUpdate, uniqueId };
+    return { isUpdate: Boolean(result.isUpdate), uniqueId: result.id || uniqueId };
 }
 
 function renderUploadTable(month, room, items) {
@@ -249,22 +240,33 @@ let selectedForCompare = [];
 let compareChartInstance = null;
 
 async function loadHistory() {
-    if (!supabaseClient) return;
+    try {
+        const response = await fetch('/api/maintenance-fees', {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' }
+        });
 
-    const { data, error } = await supabaseClient
-        .from('maintenance_fees')
-        .select('*')
-        .order('billing_month', { ascending: false });
+        if (response.status === 401) {
+            window.location.reload();
+            return;
+        }
 
-    if (error) {
-        console.error("데이터 불러오기 실패:", error);
-        return;
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            console.error("데이터 불러오기 실패:", result.error || response.status);
+            showResultModal(result.error || "관리비 내역을 불러오지 못했습니다.");
+            return;
+        }
+
+        const data = Array.isArray(result.items) ? result.items : [];
+        cachedHistoryData = data;
+        populateFilters(data);
+        renderHistoryCards();
+        renderDashboardAnalytics();
+    } catch (error) {
+        console.error("데이터 불러오기 네트워크 오류:", error);
+        showResultModal("서버와 통신하는 중 오류가 발생했습니다.");
     }
-
-    cachedHistoryData = data;
-    populateFilters(data);
-    renderHistoryCards();
-    renderDashboardAnalytics();
 }
 
 // --- 전역 상태 추가 ---

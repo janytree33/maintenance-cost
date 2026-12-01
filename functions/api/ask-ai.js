@@ -1,6 +1,17 @@
+import { verifySessionRequest } from "../_lib/auth.js";
+
 export async function onRequestPost(context) {
     try {
         const { request, env } = context;
+
+        // 0. 로그인 세션 이중 검증 (미들웨어 우회 차단)
+        const auth = await verifySessionRequest(request, env);
+        if (!auth.ok) {
+            return new Response(JSON.stringify({ error: auth.error }), {
+                status: auth.status,
+                headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
+            });
+        }
         
         // 1. 클라우드플레어 환경 변수에서 제미나이 API 키 가져오기
         const apiKey = env.GEMINI_API_KEY;
